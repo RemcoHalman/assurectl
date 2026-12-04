@@ -1,0 +1,3 @@
+audits/*
+.git/
+.DS_Store
