@@ -1,120 +1,125 @@
 #!/usr/bin/env bash
-# Usage: ./external_audit.sh <hostname>      e.g. ./external_audit.sh example.com
-# Runs basic recon and scans against one host and saves results in
-# audits/<hostname>-<date>/. Total runtime is about 2 minutes, plus the ZAP scan, which has no time limit.
-# Only run this against systems you are authorised to test. This script is not safe for production use.
+# Low-impact external assessment. Bash 3.2 compatible (macOS).
+# Usage: ./external_audit.sh HOST --authorized [--extended] [--zap]
+# Only use on explicitly authorized hosts and IP addresses.
 
-set -euo pipefail
+set -u
+set -o pipefail
+umask 077
+
+export LC_ALL=C
+
+usage() { echo "Usage: $0 HOST --authorized [--extended] [--zap]"; }
 
 target="${1:-}"
-if [ -z "$target" ]; then
-  echo "usage: $0 <audit-target>" >&2
-  exit 1
+[[ "$target" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$target" == *.* && "$target" != *..* && ${#target} -le 253 ]] || { usage; exit 1; }
+shift
+
+extended=0; zap=0; authorized=0
+for arg in "$@"; do
+    case "$arg" in
+        --authorized) authorized=1;;
+        --extended) extended=1;;
+        --zap) zap=1;;
+        *) usage; exit 1;;
+    esac
+done
+
+[[ $authorized == 1 ]] || { echo 'Explicit --authorized required.' >&2; exit 1; }
+for tool in dig curl nmap openssl gtimeout; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool (brew install nmap coreutils)" >&2; exit 1; }
+done
+
+root="$(cd "$(dirname "$0")" && pwd)"
+dir="$root/audits/${target}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir -p "$dir"/{recon,scans,evidence,report,zap}
+report="$dir/report/summary.md"
+
+printf '# External exposure assessment\n\n- Host: %s\n- UTC: %s\n- Extended: %s\n- ZAP requested: %s\n\n| Check | Status | Evidence |\n|---|---|---|\n' "$target" "$(date -u)" "$extended" "$zap" > "$report"
+record() { printf '| %s | %s | `%s` |\n' "$1" "$2" "$3" >> "$report"; }
+
+run() {  local name="$1" file="$2" limit="$3" rc=0; shift 3
+    printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$name"
+    gtimeout -k 5s "$limit" "$@" > "$dir/$file" 2>&1 || rc=$?
+    if [[ $rc == 0 ]]; then record "$name" 'Completed; review evidence' "$file"; else record "$name" "Incomplete / exit $rc" "$file"; fi
+    sleep 1
+}
+url="https://$target"
+
+# DNS queries do not scan discovered addresses.
+for resolver in 1.1.1.1 8.8.8.8; do
+    for type in A AAAA CNAME; do
+        run "DNS $resolver $type" "recon/dns-$resolver-$type.txt" 8s dig "@$resolver" "$target" "$type" +time=2 +tries=1 +noall +answer
+    done
+done
+
+for type in MX TXT NS CAA SOA; do
+    run "DNS $type" "recon/dns-$type.txt" 8s dig "$target" "$type" +time=2 +tries=1 +noall +answer
+done
+
+# Resolve a single IPv4; confirm it separately before sending direct IP probes.
+IP=$(awk '$4=="A" {print $5}' "$dir/recon/dns-1.1.1.1-A.txt" | head -n 1)
+if [[ ! "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "No IPv4 answer; DNS evidence saved to $dir" >&2; exit 1
 fi
 
-# Ask for the sudo password once. nmap needs root for SYN and UDP scans.
-# The loop keeps sudo unlocked during long scans and is stopped on exit.
-sudo -v
-while true; do sudo -n true; sleep 50; done 2>/dev/null &
-trap 'kill $!' EXIT
+printf '\nResolved IPv4: %s\n' "$IP"
+printf 'Confirm this IP is explicitly in scope (not just a shared CDN address). Type the IP to continue: '
 
-# Create the results folder: audits/<target>-<date>/
-root="$(cd "$(dirname "$0")" && pwd)"
-dir="$root/audits/${target}-$(date +%Y-%m-%d)"
+read -r approved_ip || exit 1
+[[ "$approved_ip" == "$IP" ]] || { echo 'IP not confirmed; stopping.'; exit 1; }
+printf '\n- Confirmed IPv4: %s\n' "$IP" > "$dir/evidence/scope.md"
 
-mkdir -p "$dir"/{recon,scans,evidence,report,zap,prowler,aws}
-echo "$dir"
+run 'Reverse DNS' recon/reverse-dns.txt 8s dig -x "$IP" +time=2 +tries=1 +short
 
-# Resolve the hostname to an IPv4 address. Every scan below uses $IP.
-# If the lookup fails, check for typos or a missing DNS record.
-IP=$(dig @1.1.1.1 "$target" A +short | grep -E '^[0-9.]+$' | head -1)
-[ -z "$IP" ] && { echo "no A record for $target" >&2; exit 1; }
+if command -v whois >/dev/null; then
+    run 'IP WHOIS' recon/whois-ip.txt 20s whois "$IP"
+    run 'Domain WHOIS' recon/whois-domain.txt 20s whois "$target"
+fi
 
-# --- DNS ---------------------------------------------------------------
-# Compare answers from two public resolvers. Different IPs can mean a
-# split-horizon setup, a CDN, or stale DNS records.
-dig @1.1.1.1 "$target" A +short
-dig @8.8.8.8 "$target" A +short
-dig "$target" AAAA +short
+# Public CT lookup. No discovered host is contacted.
+run 'Certificate transparency' recon/ct.json 25s curl -q --silent --show-error --fail --max-time 20 --get --data-urlencode "q=$target" --data-urlencode 'output=json' https://crt.sh/
 
-nslookup "$target" 1.1.1.1
-nslookup "$target" 8.8.8.8
-# Ask the domain's own nameserver. Skipped for subdomains with no NS record.
-ns=$(dig "$target" NS +short | head -1)
-[ -n "$ns" ] && { nslookup "$target" "$ns" || true; }
+# TCP connect scan: no NSE, no OS detection, no UDP, no root.
+ports='21,22,23,25,53,80,110,143,443,445,465,587,993,995,1433,1883,3306,3389,5432,6379,8000,8080,8083,8084,8443,8883,9001,9200,27017'
+run 'Selected TCP ports' scans/tcp-console.txt 150s nmap -n -Pn -sT -T2 --max-rate 5 --max-parallelism 1 --max-retries 1 --host-timeout 120s -p "$ports" -oA "$dir/scans/tcp" "$IP"
 
-# Save the records. Fix: remove DNS records that point at old or unused
-# services, and make sure TXT records (SPF/DKIM/DMARC) do not leak internal info.
-for type in ANY CNAME MX TXT NS; do
-  dig "$target" "$type" +noall +answer
-done | tee "$dir/recon/dns-records.txt" || true
+# Pin web requests to the confirmed IP while preserving hostname/SNI.
+https=(curl -q --silent --show-error --noproxy '*' --connect-timeout 5 --max-time 10 --max-filesize 1048576 --resolve "$target:443:$IP")
+run 'HTTPS headers' scans/https-headers.txt 15s "${https[@]}" -D - -o /dev/null "$url/"
+run 'HTTP redirect' scans/http-redirect.txt 15s curl -q --silent --show-error --noproxy '*' --connect-timeout 5 --max-time 10 --resolve "$target:80:$IP" -I "http://$target/"
+run 'CORS sample' scans/cors.txt 15s "${https[@]}" -H 'Origin: https://untrusted.example' -D - -o /dev/null "$url/"
+run 'Error handling sample' scans/not-found.txt 15s "${https[@]}" -i "$url/audit-not-found-$(date +%s)"
 
-# --- Recon -------------------------------------------------------------
-# Reverse DNS, who owns the IP (for AWS this shows the region) and the
-# domain registration. "|| true" stops one failed lookup from ending the script.
-dig -x "$IP" +short | tee "$dir/recon/reverse-dns.txt" || true
-whois "$IP" | tee "$dir/recon/whois-ip.txt" || true
-whois "$target" | tee "$dir/recon/whois-domain.txt" || true
-# Network path to the host. Lines with "* * *" are routers that drop probes.
-# This is normal on AWS and is not an error.
-traceroute -w 2 -q 1 -m 15 "$IP" | tee "$dir/recon/traceroute.txt" || true
+# One TLS handshake, certificate verification enabled. No MQTT subscription.
+run 'HTTPS certificate handshake' scans/tls-handshake.txt 15s openssl s_client -connect "$IP:443" -servername "$target" -verify_hostname "$target" -verify_return_error </dev/null
+if [[ $extended == 1 ]]; then
+    run 'Top 1000 TCP ports' scans/tcp-extended-console.txt 720s nmap -n -Pn -sT -T2 --max-rate 5 --max-parallelism 1 --max-retries 1 --host-timeout 690s --top-ports 1000 -oA "$dir/scans/tcp-extended" "$IP"
+    # Deliberately omit exhaustive TLS cipher enumeration: it generates many handshakes.
+    for proto in tls1_2 tls1_3; do
+        run "TLS $proto handshake" "scans/$proto.txt" 15s openssl s_client -connect "$IP:443" -servername "$target" -verify_hostname "$target" -verify_return_error "-$proto" </dev/null
+    done
+fi
 
-# --- Open TCP ports ----------------------------------------------------
-# Scans the 1000 most common ports. Results are in scans/full-tcp.*
-# Fix: close every port that is not needed. On AWS, remove the rule from the
-sudo nmap -Pn -sS --top-ports 1000 -T4 --max-retries 1 --host-timeout 30s "$IP" \
-  -oA "$dir/scans/full-tcp"
+if [[ $zap == 1 ]]; then
+    # ZAP is optional: spidering has no strict request-count guarantee.
+    # Use only on an isolated staging copy with approved network egress.
+    echo 'ZAP baseline is not executed by this production audit.'
+    record 'ZAP baseline' 'Skipped; run on staging separately' 'zap/'
+fi
 
-# --- Open UDP ports ----------------------------------------------------
-# Same check for the 20 most common UDP ports. Results are in scans/udp.*
-# "open|filtered" means nmap could not tell. Treat it as worth a manual look.
-sudo nmap -Pn -sU --top-ports 20 -T4 --max-retries 1 --host-timeout 20s "$IP" \
-  -oA "$dir/scans/udp"
+cat >> "$report" <<'REPORT'
 
-# --- TLS / certificate -------------------------------------------------
-# Lists the TLS versions and ciphers the server accepts, plus the certificate.
-# Fix: disable SSLv3, TLS 1.0 and TLS 1.1 and any cipher rated weak ("C" or "F").
-# Renew the certificate if it is expired or the hostname does not match.
-nmap -Pn -p 443 --host-timeout 20s \
-  --script ssl-enum-ciphers,ssl-cert \
-  "$target" \
-  -oN "$dir/scans/tls.txt"
+## Manual review
 
-# --- HTTP headers ------------------------------------------------------
-# Look for missing security headers: Strict-Transport-Security,
-# Content-Security-Policy, X-Content-Type-Options, X-Frame-Options.
-curl -I --max-time 10 "https://$target" \
-  | tee "$dir/scans/http-headers.txt"
+- Inspect TCP results for unexpected reachable services and timeout warnings.
+- Inspect HTTP headers, redirect destination, cookie attributes and TLS verification.
+- CORS sample covers only the root URL, not every API endpoint.
+- Review the error response for debug output; treat evidence as confidential.
+- DNS and CT results may reveal other addresses; those were not scanned
+- A completed command is not a security pass. A timeout is not proof of closure.
+- IPv6, UDP, authenticated authorization, AWS configuration and MQTT ACLs are outside this run.
+- No active exploitation, brute force, load testing, or automated spidering was performed.
+REPORT
 
-# --- MQTT --------------------------------------------------------------
-# MQTT is a messaging protocol used by IoT devices and brokers.
-# 1883 = plain text, 8883 = TLS, 8083/8084/9001 = MQTT over WebSocket.
-nmap -Pn -p 1883,8883,8083,8084,9001 --host-timeout 15s \
-  --script mqtt-subscribe \
-  "$IP" \
-  -oN "$dir/scans/mqtt.txt" || true
-
-# --- WebSocket ---------------------------------------------------------
-# Sends a WebSocket upgrade request to common paths over HTTPS.
-# "101" = the server accepted the upgrade, so a WebSocket endpoint exists.
-# 400/401/403/404 = no open endpoint at that path. "000" = no connection.
-for path in / /ws /mqtt /websocket /socket.io/; do
-  code=$(curl -s -o /dev/null -w '%{http_code}' --http1.1 --max-time 2 \
-    -H "Connection: Upgrade" \
-    -H "Upgrade: websocket" \
-    -H "Sec-WebSocket-Version: 13" \
-    -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
-    "https://$target$path" || true)
-  echo "$path -> $code"
-done | tee "$dir/scans/websocket.txt"
-
-# --- ZAP ---------------------------------------------------------------
-# Spiders the site, then runs an ACTIVE scan that sends attack payloads.
-# It can create data and slow the app, so only run it on systems you may test.
-# The HTML report is saved to zap/report.html. Fix each alert by its risk
-# level (High first). The report lists a solution for every alert.
-# This step has no time limit and can take many minutes.
-/Applications/ZAP.app/Contents/Java/zap.sh -cmd \
-  -quickurl "https://$target" \
-  -quickout "$dir/zap/report.html" \
-  -quickprogress || true
+printf '\nAudit evidence: %s\nSummary: %s\n' "$dir" "$report"
